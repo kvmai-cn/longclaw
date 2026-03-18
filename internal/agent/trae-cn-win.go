@@ -711,39 +711,19 @@ func (a *TraeCNWinAgent) clickSendButton(ctx context.Context) error {
 
 	log.Printf("使用 CDP Target ID: %s", targetID)
 
-	// 模拟按下回车键
-	pressEnterJS := `(function() {
-		const element = document.querySelector('.chat-input-v2-input-box-editable');
-		if (!element) {
-			return { success: false, error: 'element not found' };
-		}
-		
-		// 创建并触发 Enter 键事件
-		const keyEvent = new KeyboardEvent('keydown', {
-			key: 'Enter',
-			code: 'Enter',
-			keyCode: 13,
-			which: 13,
-			bubbles: true,
-			cancelable: true
-		});
-		element.dispatchEvent(keyEvent);
-		
-		return { success: true };
-	})()`
+	// 执行点击发送按钮
+	clickJS := `document.querySelector('.chat-input-v2-send-button').click()`
 
-	log.Printf("正在模拟按下回车键...")
+	log.Printf("正在点击发送按钮...")
 
-	result, err := a.ExecuteCDPCommand(targetID, "Runtime.evaluate", map[string]interface{}{
-		"expression":    pressEnterJS,
-		"returnByValue": true,
+	_, err = a.ExecuteCDPCommand(targetID, "Runtime.evaluate", map[string]interface{}{
+		"expression": clickJS,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to press Enter key: %w", err)
+		return fmt.Errorf("failed to click send button: %w", err)
 	}
 
-	log.Printf("CDP返回结果: %+v", result)
-	log.Printf("✓ 回车键按下成功")
+	log.Printf("✓ 发送按钮点击成功")
 
 	return nil
 }

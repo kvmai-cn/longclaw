@@ -59,6 +59,7 @@ type BroadcastResponse struct {
 func (a *API) Broadcast(c *gin.Context) {
 	var req BroadcastRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		log.Printf("✗ 广播请求参数错误: %v", err)
 		c.JSON(http.StatusBadRequest, BroadcastResponse{
 			Success: false,
 			Message: err.Error(),
@@ -81,6 +82,7 @@ func (a *API) Broadcast(c *gin.Context) {
 	// 获取指定通道
 	ch, ok := a.channelManager.Get(req.Channel)
 	if !ok {
+		log.Printf("✗ 通道不存在: %s", req.Channel)
 		c.JSON(http.StatusNotFound, BroadcastResponse{
 			Success: false,
 			Message: "channel not found: " + req.Channel,
@@ -89,7 +91,9 @@ func (a *API) Broadcast(c *gin.Context) {
 	}
 
 	// 发送消息到指定通道
+	log.Printf("→ 发送消息到 [%s] 通道，接收者: %s", req.Channel, req.To)
 	if err := ch.SendMessage(c.Request.Context(), msg); err != nil {
+		log.Printf("✗ 发送消息失败: %v", err)
 		c.JSON(http.StatusInternalServerError, BroadcastResponse{
 			Success: false,
 			Message: err.Error(),
@@ -97,6 +101,7 @@ func (a *API) Broadcast(c *gin.Context) {
 		return
 	}
 
+	log.Printf("✓ 消息发送成功")
 	c.JSON(http.StatusOK, BroadcastResponse{
 		Success: true,
 		Message: "broadcast success",

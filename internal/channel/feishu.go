@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync"
+	"time"
 
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
-	eventv1 "github.com/larksuite/oapi-sdk-go/v3/service/event/v1"
-	"github.com/larksuite/oapi-sdk-go/v3/core"
-	"github.com/larksuite/oapi-sdk-go/v3/core/consts"
-	"github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
 
 // FeishuChannel 飞书通道实现
@@ -20,9 +22,13 @@ type FeishuChannel struct {
 	encryptKey        string
 	verificationToken string
 	eventURL          string
-	client            *core.Client
-	messageCallback   func(msg *Message)
+	client            *lark.Client
+	imClient          *larkim.V1
+	wsClient          *larkws.Client
 	dispatcher        *dispatcher.EventDispatcher
+	messageCallback   func(msg *Message)
+	wsStarted         bool
+	mu                sync.RWMutex
 }
 
 // NewFeishuChannel 创建飞书通道
@@ -58,51 +64,104 @@ func (ch *FeishuChannel) Initialize(config map[string]interface{}) error {
 		ch.eventURL = eventURL
 	}
 
-	// 创建飞书客户端
-	ch.client = core.NewClient(
-		core.WithAppCredential(core.NewAppCredential(ch.appID, ch.appSecret)),
-		core.WithLogLevel(consts.LogLevelInfo),
+	// 创建飞书客户端（使用完整的 lark.Client）
+	ch.client = lark.NewClient(ch.appID, ch.appSecret,
+		lark.WithLogLevel(larkcore.LogLevelInfo),
+		lark.WithReqTimeout(30*time.Second),
 	)
 
-	// 创建事件分发器
-	ch.dispatcher = dispatcher.NewEventDispatcher(func(ctx context.Context, event *dispatcher.Event) error {
-		// 打印收到的事件
-		log.Printf("📨 飞书收到事件:")
-		log.Printf("   事件ID: %s", event.EventId)
-		log.Printf("   事件类型: %s", event.Type)
-		log.Printf("   时间戳: %s", event.Timestamp)
+	// 获取 IM 客户端
+	ch.imClient = ch.client.Im.V1
 
-		// 解析事件内容
-		eventData := event.GetEvent()
-		eventJSON, _ := json.MarshalIndent(eventData, "   ", "  ")
-		log.Printf("   事件内容: %s", string(eventJSON))
+	// 创建事件分发器（用于处理消息）
+	// 注意：持久化连接模式下，两个参数必须是空字符串
+	ch.dispatcher = dispatcher.NewEventDispatcher("", "")
 
-		// 如果是消息事件，提取消息内容
-		if event.EventType() == "im.message.receive_v1" {
-			if msgEvent, ok := eventData.(*eventv1.MessageReceivedEvent); ok {
-				content := msgEvent.Message.Content
-				log.Printf("   消息内容: %s", content)
+	// 注册消息接收事件处理器
+	ch.dispatcher.OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
+		log.Printf("📨 飞书收到消息事件:")
 
-				// 尝试解析content（可能是JSON字符串）
-				var contentMap map[string]interface{}
-				if err := json.Unmarshal([]byte(content), &contentMap); err == nil {
-					if text, ok := contentMap["text"].(string); ok {
-						log.Printf("   消息文本: %s", text)
+		// 获取事件数据
+		if event.Event != nil {
+			// 发送者信息
+			if event.Event.Sender != nil {
+				if event.Event.Sender.SenderId != nil {
+					log.Printf("   发送者ID: %s", *event.Event.Sender.SenderId)
+				}
+				if event.Event.Sender.SenderType != nil {
+					log.Printf("   发送者类型: %s", *event.Event.Sender.SenderType)
+				}
+			}
 
-						// 调用回调函数
+			// 消息信息
+			if event.Event.Message != nil {
+				if event.Event.Message.MessageType != nil {
+					log.Printf("   消息类型: %s", *event.Event.Message.MessageType)
+				}
+				if event.Event.Message.ChatId != nil {
+					log.Printf("   聊天ID: %s", *event.Event.Message.ChatId)
+				}
+				if event.Event.Message.ChatType != nil {
+					log.Printf("   聊天类型: %s", *event.Event.Message.ChatType)
+				}
+
+				// 消息内容（v2.0版本需要解析content内容）
+				if event.Event.Message.Content != nil {
+					log.Printf("   消息内容: %s", *event.Event.Message.Content)
+
+					// 构建Extra字段，包含发送者ID、聊天ID等信息
+					extra := make(map[string]interface{})
+					var toUserID string // 用于 To 字段，类似QQ的处理方式
+					if event.Event.Sender != nil && event.Event.Sender.SenderId != nil {
+						// UserId 是一个结构体，包含 OpenId, UserId, UnionId
+						// 优先使用 OpenId，如果没有则使用 UserId
+						if event.Event.Sender.SenderId.OpenId != nil {
+							toUserID = *event.Event.Sender.SenderId.OpenId
+							extra["user_id"] = toUserID
+							extra["open_id"] = toUserID
+						} else if event.Event.Sender.SenderId.UserId != nil {
+							toUserID = *event.Event.Sender.SenderId.UserId
+							extra["user_id"] = toUserID
+						}
+					}
+					if event.Event.Message.ChatId != nil {
+						extra["chat_id"] = *event.Event.Message.ChatId
+					}
+					if event.Event.Message.MessageId != nil {
+						extra["message_id"] = *event.Event.Message.MessageId
+					}
+
+					// 解析content，获取文本内容
+					contentMap := make(map[string]interface{})
+					if err := json.Unmarshal([]byte(*event.Event.Message.Content), &contentMap); err == nil {
+						if text, ok := contentMap["text"].(string); ok {
+							log.Printf("   消息文本: %s", text)
+
+							// 调用回调函数
+							if ch.messageCallback != nil {
+								ch.messageCallback(&Message{
+									From:    "feishu",
+									To:      toUserID, // 使用 To 字段保存接收者ID，类似QQ
+									Content: text,
+									Extra:   extra,
+								})
+							}
+						}
+					} else {
+						// 如果解析失败，直接使用原始内容
 						if ch.messageCallback != nil {
 							ch.messageCallback(&Message{
 								From:    "feishu",
-								Content: text,
+								To:      toUserID, // 使用 To 字段保存接收者ID，类似QQ
+								Content: *event.Event.Message.Content,
+								Extra:   extra,
 							})
 						}
 					}
 				}
 
-				// 提取发送者信息
-				if msgEvent.Sender != nil && msgEvent.Sender.SenderId != nil {
-					log.Printf("   发送者ID: %s", msgEvent.Sender.SenderId.UserId)
-					log.Printf("   发送者OpenID: %s", msgEvent.Sender.SenderId.OpenId)
+				if event.Event.Message.MessageId != nil {
+					log.Printf("   消息ID: %s", *event.Event.Message.MessageId)
 				}
 			}
 		}
@@ -116,51 +175,67 @@ func (ch *FeishuChannel) Initialize(config map[string]interface{}) error {
 
 // SendMessage 发送消息
 func (ch *FeishuChannel) SendMessage(ctx context.Context, msg *Message) error {
-	if ch.client == nil {
-		return fmt.Errorf("feishu client not initialized")
+	if ch.imClient == nil {
+		return fmt.Errorf("feishu im client not initialized")
+	}
+
+	// 检查是否有接收者（类似QQ的处理方式）
+	if msg.To == "" {
+		return fmt.Errorf("receive_id (msg.To) is required for sending Feishu messages")
 	}
 
 	// 序列化消息内容为JSON字符串
-	contentJSON, err := json.Marshal(map[string]string{
+	contentStr, err := json.Marshal(map[string]string{
 		"text": msg.Content,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal content: %w", err)
 	}
 
-	// 构建飞书消息请求
-	req := v1.NewCreateMessageReqBuilder().
-		ReceiveIdType("open_id").
+	// 构建飞书消息请求（直接使用 To 字段作为接收者）
+	receiveIdType := "open_id"
+	receiveID := msg.To
+
+	log.Printf("→ 构建飞书消息请求:")
+	log.Printf("   receiveID: %s", receiveID)
+	log.Printf("   content: %s", string(contentStr))
+
+	// 先构建 body
+	body := larkim.NewCreateMessageReqBodyBuilder().
+		Content(string(contentStr)).
 		MsgType("text").
-		Body(v1.NewCreateMessageReqBodyBuilder().
-			Content(string(contentJSON)).
-			Build()).
+		ReceiveId(receiveID).
 		Build()
 
-	// 添加接收者信息
-	if msg.Extra != nil {
-		if receiveID, ok := msg.Extra["receive_id"].(string); ok {
-			req.ReceiveId = receiveID
-		}
-		if receiveIDType, ok := msg.Extra["receive_id_type"].(string); ok {
-			req.ReceiveIdType = receiveIDType
-		}
-		if msgType, ok := msg.Extra["msg_type"].(string); ok {
-			req.MsgType = msgType
-		}
+	if body == nil {
+		return fmt.Errorf("failed to build message body: body is nil")
 	}
 
+	log.Printf("   body 构建成功")
+
+	// 再构建 request，传入已构建的 body
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(receiveIdType).
+		Body(body).
+		Build()
+
+	if req == nil {
+		return fmt.Errorf("failed to build message request: request is nil")
+	}
+
+	log.Printf("   request 构建成功，准备发送")
+
 	// 使用SDK发送消息
-	imService := v1.NewMessageService(ch.client)
-	resp, err := imService.CreateMessage(ctx, req)
+	resp, err := ch.imClient.Message.Create(ctx, req)
 	if err != nil {
 		return fmt.Errorf("failed to send message: %w", err)
 	}
 
-	if resp.StatusCode != 0 {
-		return fmt.Errorf("feishu api error: %s (code: %d)", resp.Msg, resp.StatusCode)
+	if !resp.Success() {
+		return fmt.Errorf("feishu api error: %s (code: %d)", resp.Msg, resp.Code)
 	}
 
+	log.Printf("✓ 飞书消息发送成功 (message_id: %s, receive_id: %s)", resp.Data.MessageId, receiveID)
 	return nil
 }
 
@@ -170,58 +245,72 @@ func (ch *FeishuChannel) ReceiveMessage(ctx context.Context, callback func(msg *
 	return nil
 }
 
-// Start 启动通道 - 启动WebSocket监听
+// Start 启动通道 - 启动WebSocket持久化连接
 func (ch *FeishuChannel) Start(ctx context.Context) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	if ch.wsStarted {
+		return fmt.Errorf("feishu channel already started")
+	}
+
 	if ch.appID == "" || ch.appSecret == "" {
 		return fmt.Errorf("feishu app_id or app_secret not configured, cannot receive messages")
 	}
 
-	// 使用SDK启动WebSocket监听
-	eventService := eventv1.NewEventService(ch.client)
+	log.Printf("→ 启动 [feishu] 通道...")
 
-	// 获取WebSocket URL
-	getWSURLReq := eventv1.NewGetWebSocketURLReqBuilder().
-		Body(eventv1.NewGetWebSocketURLReqBodyBuilder().
-			AppId(ch.appID).
-			Build()).
-		Build()
+	// 创建WebSocket客户端（持久化连接方式）
+	ch.wsClient = larkws.NewClient(ch.appID, ch.appSecret,
+		larkws.WithEventHandler(ch.dispatcher),
+		larkws.WithLogLevel(larkcore.LogLevelInfo),
+	)
 
-	wsURLResp, err := eventService.GetWebSocketURL(ctx, getWSURLReq)
-	if err != nil {
-		return fmt.Errorf("failed to get websocket URL: %w", err)
-	}
+	// 启动WebSocket连接（这是阻塞的，需要在goroutine中运行）
+	go func() {
+		log.Printf("   正在建立飞书WebSocket持久化连接...")
+		err := ch.wsClient.Start(ctx)
+		if err != nil {
+			log.Printf("✗ 飞书WebSocket连接失败: %v", err)
+			ch.mu.Lock()
+			ch.wsStarted = false
+			ch.mu.Unlock()
+			return
+		}
+		ch.mu.Lock()
+		ch.wsStarted = false
+		ch.mu.Unlock()
+	}()
 
-	if wsURLResp.StatusCode != 0 {
-		return fmt.Errorf("failed to get websocket URL: %s (code: %d)", wsURLResp.Msg, wsURLResp.StatusCode)
-	}
-
-	wsURL := wsURLResp.Data.Url
-	log.Printf("✓ 飞书WebSocket URL获取成功: %s", wsURL)
-
-	// 启动WebSocket连接监听消息
-	if err := ch.dispatcher.StartWebSocket(ctx, wsURL, ch.verificationToken, ch.encryptKey); err != nil {
-		return fmt.Errorf("failed to start websocket: %w", err)
-	}
-
-	log.Printf("✓ 飞书WebSocket监听已启动")
+	ch.wsStarted = true
+	log.Printf("✓ [feishu] 通道已启动 (app_id: %s)", ch.appID)
+	log.Printf("   正在通过WebSocket持久化连接接收飞书事件...")
 	return nil
 }
 
 // Stop 停止通道
 func (ch *FeishuChannel) Stop() error {
-	// 停止WebSocket监听
-	if ch.dispatcher != nil {
-		ch.dispatcher.StopWebSocket()
-		log.Printf("✓ 飞书WebSocket监听已停止")
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	if ch.wsClient != nil && ch.wsStarted {
+		log.Printf("→ 停止 [feishu] WebSocket连接...")
+		// Note: larkws.Client 没有 Stop() 方法，它会随 context 取消而自动关闭
+		// 这里我们只是标记状态
+		ch.wsStarted = false
 	}
+
+	log.Printf("✓ [feishu] 通道已停止")
 	return nil
 }
 
 // Close 关闭通道
 func (ch *FeishuChannel) Close() error {
-	// 清理资源
-	if ch.dispatcher != nil {
-		ch.dispatcher.StopWebSocket()
-	}
 	return nil
+}
+
+// HandleEvent 处理飞书推送的事件（用于Webhook方式，持久化连接模式下不需要）
+func (ch *FeishuChannel) HandleEvent(ctx context.Context, payload []byte) (interface{}, error) {
+	// 持久化连接模式下不需要这个方法
+	return nil, fmt.Errorf("handleEvent not supported in persistent connection mode")
 }
